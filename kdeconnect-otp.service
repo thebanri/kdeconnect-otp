@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy verification codes from KDE Connect notifications
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/kdeconnect-otp
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Copy verification codes from KDE Connect phone notifications to the clipboard.
+
+One clear code is copied at once. If several numbers could be the code, nothing
+is guessed: a notification offers one button per candidate.
+
+  kdeconnect-otp               run the listener (systemd user service)
+  kdeconnect-otp --text "..."  show what would be picked from a message
+  kdeconnect-otp --test        run the self-check
+"""
+import html
+import re
+import subprocess
+import sys
+import threading
+
+IFACE = "org.kde.kdeconnect.device.notifications"
+
+# Same-length folding, so match positions stay valid in the original text.
+FOLD = str.maketrans("İIıŞşĞğÜüÖöÇç", "iiissgguuoocc")
+
+KEY = re.compile(
+    r"\b(?:(?:guvenlik|dogrulama|onay|giris)?kod\w*|codes?|sifre\w*|parola\w*|password|passcode"
+    r"|otp|pin|verification|dogrulama\w*)\b")
+
+# Numbers that are never the code. Blanked out before looking for candidates.
+NOISE = [re.compile(p) for p in (
+    r"https?://\S+|www\.\S+|\b[\w-]+(?:\.[\w-]+)+/\S*",
+    # Phone numbers
+    r"\+\d[\d ()-]{7,}\d|\b0 ?\(?\d{3}\)?[ -]?\d{3}[ -]?\d{2}[ -]?\d{2}\b",
+    r"\b444 ?\d ?\d{3}\b|\b444 \d{2} \d{2}\b|\b0?8[05]0 \d{3} \d{2} ?\d{2}\b",
+    # Dates and times
+    r"\b\d{1,4}([./-])\d{1,2}\1\d{1,4}\b|\b\d{1,2}[:.]\d{2}(?:[:.]\d{2})?\b(?![.,]?\d)",
+    # Amounts
+    r"[₺$€£] ?\d[\d.,]*|\b\d[\d.,]* ?(?:[₺$€£%]|(?:tl|lira\w*|usd|eur|euro|dolar|puan|gb|mb)\b"
+    r"|try\b(?! (?:again|to)\b))",
+    r"\b\d+(?:[.,]\d{3})*[.,]\d{2}\b|\b\d{1,3}(?:[.,]\d{3})+\b",
+    # Card and account tails
+    r"(?:[*•]+|\bx{2,}) ?-?\d{3,4}\b",
+    r"\b\d{4} ?(?:ile biten|(?:no'?lu|nolu|numarali)\b)|\b\d{4} (?:kart|hesab)\w*",
+    r"\b(?:sonu|son (?:4|dort) hane\w*|ending(?: in| with)?|last (?:4|four)(?: digits)?)[ :]*\d{4}\b",
+    # Order, reference, customer... numbers
+    r"\b\d+ ?(?:no'?lu|nolu|numarali)\b",
+    r"\b(?:ref|referans|reference|siparis|order|fatura|invoice|takip|tracking|islem|transaction|abone"
+    r"|musteri|customer|hesap|account|mersis|tc|tckn|kart|card|dosya|bilet|ticket|pnr|kargo|gonderi)\w*"
+    r"(?: (?:takip|tracking))?(?: ?(?:no|nu|numara\w*|number|id)\b)?[ :.#]*(?=\w*\d)[\w-]+",
+    # Codes that are not for verification
+    r"\b(?:indirim|promosyon|kampanya|kupon|posta|hata|discount|promo|coupon|postal|zip|error)\w* "
+    r"(?:kod\w*|code)[ :]*(?:is )?(?=\w*\d)[\w-]+",
+    r"\b3d ?secure\b|\bb\d{3}\b",
+)]
+
+DIGITS = re.compile(r"(?<!\w)(?<!\d[-.,/:])(?:\d{3}[ -]\d{3}|\d{4}[ -]\d{4}|\d{4,8})(?!\w|[-.,/:]\d)")
+ALNUM = re.compile(r"(?<!\w)(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{5,8}(?!\w)")
+
+
+def extract(text, title=""):
+    """Return [(score, code, context)], best first; empty if the message has no code."""
+    full = f"{title}\n{text}"
+    low = full.translate(FOLD).lower()
+    if len(low) != len(full):  # exotic characters that change length when lowered
+        full = low
+    for pattern in NOISE:
+        low = pattern.sub(lambda m: "\0" * len(m.group()), low)
+    keys = list(KEY.finditer(low))
+    if not keys:
+        return []
+    # A bare title is usually the sender, often a short number such as "3444".
+    first = 0 if KEY.search(low[:len(title)]) else len(title)
+    visible = "".join("\0" if l == "\0" else c for c, l in zip(full, low))
+    hits = [(m, 0) for m in DIGITS.finditer(visible)] + [(m, -1) for m in ALNUM.finditer(visible)]
+    best = {}
+    previous_end = 0
+    for m, base in sorted(hits, key=lambda h: h[0].start()):
+        if m.start() < first:
+            continue
+        code = re.sub(r"[ -]", "", m.group())
+        score = base
+        near = -5
+        for k in keys:
+            before = k.end() <= m.start()
+            gap = low[k.end():m.start()] if before else low[m.end():k.start()]
+            near = max(near, (10 if before else 9) - len(gap) // 5 - (5 if re.search(r"[.!?;\n]\s", gap) else 0))
+        score += near
+        if len(code) == 6:
+            score += 2
+        if re.fullmatch(r"20[2-3]\d", code):
+            score -= 4
+        if low[m.start() - 1] == "#" and not low[m.end():].strip():
+            score += 5  # "@site.com #123456": the web OTP format
+        context = re.sub(r"[\s\0]+", " ", full[max(previous_end, m.start() - 40):m.start()]).strip()
+        previous_end = m.end()
+        if code not in best or score > best[code][0]:
+            best[code] = (score, code, context)
+    return sorted(best.values(), key=lambda c: -c[0])
+
+
+def clear_winner(found):
+    return found[0][0] >= 1 and (len(found) == 1 or found[0][0] - found[1][0] >= 4)
+
+
+def copy(code):
+    # stdin, not argv, so the code is not visible in the process list.
+    subprocess.run(["wl-copy", "--sensitive", "--type", "text/plain"], input=code.encode(), check=True)
+
+
+def offer(found, sender):
+    """Copy or ask. Blocks until the notification closes, so run it in a thread."""
+    found = found[:4]
+    winner = clear_winner(found)
+    if winner:
+        copy(found[0][1])
+        summary, body, others = f"Kod kopyalandı: {found[0][1]}", sender, found[1:]
+        if others:
+            body += "\nYanlışsa diğerini seç:"
+    else:
+        summary, body, others = "Hangi kodu kopyalayayım?", sender, found
+    body = html.escape(body)
+    for _, code, context in others:
+        body += f"\n<b>{code}</b> {html.escape(context)}"
+    command = ["notify-send", "--app-name=Doğrulama kodu", "--icon=edit-copy", "--transient",
+               f"--expire-time={8000 if winner and not others else 30000}"]
+    command += [f"--action={code}={code}" for _, code, _ in others]
+    chosen = subprocess.run(command + ["--", summary, body], stdout=subprocess.PIPE, text=True).stdout.strip()
+    if chosen in {code for _, code, _ in others}:
+        copy(chosen)
+
+
+def listen():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    seen = {}  # notification path -> codes already handled; chats re-send old messages on update
+
+    def on_signal(_bus, _sender, path, _iface, signal, args):
+        if signal == "allNotificationsRemoved":
+            seen.clear()
+            return
+        path = f"{path}/{args.unpack()[0]}"
+        if signal == "notificationRemoved":
+            seen.pop(path, None)
+            return
+        try:
+            data = bus.call_sync("org.kde.kdeconnect", path, "org.freedesktop.DBus.Properties", "GetAll",
+                                 GLib.Variant("(s)", (f"{IFACE}.notification",)), None,
+                                 Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        except GLib.Error as error:
+            print(f"cannot read notification: {error.message}", file=sys.stderr)
+            return
+        title = data.get("title", "")
+        found = extract(data.get("text") or data.get("ticker", ""), title)
+        old = seen.setdefault(path, set())
+        fresh = [c for c in found if c[1] not in old]
+        old.update(c[1] for c in found)
+        # "silent" marks notifications that were already on the phone when it connected.
+        if fresh and not data.get("silent"):
+            sender = " · ".join(filter(None, (data.get("appName"), title)))
+            threading.Thread(target=offer, args=(fresh, sender), daemon=True).start()
+
+    bus.signal_subscribe("org.kde.kdeconnect", IFACE, None, None, None, Gio.DBusSignalFlags.NONE, on_signal)
+    GLib.MainLoop().run()
+
+
+def self_check():
+    copied = {
+        "Doğrulama kodunuz: 123456": "123456",
+        "ONAY KODU: 482913. Kimseyle paylaşmayın. B002": "482913",
+        "G-735201 is your Google verification code.": "735201",
+        "Your WhatsApp code: 123-456\nDon't share this code": "123456",
+        "1234 ile biten kartınızla 1.250,00 TL tutarındaki işlem için şifreniz 847261. Ref: 99887766": "847261",
+        "13.12.2026 14:35 tarihli 5000 TL harcamanız için 3D Secure şifreniz: 559021": "559021",
+        "Sipariş no: 45871236. Teslimat kodunuz 7712": "7712",
+        "Kodunuz 903817. Sorularınız için 0850 222 04 04 veya 444 0 333": "903817",
+        "Your code is 4821. Try again before 15:30": "4821",
+        "Your Steam Guard code is R4K7P": "R4K7P",
+        "İŞLEM ŞİFRENİZ 220144, 3 dakika geçerlidir": "220144",
+        "Kodunuz: 661204 @example.com #661204": "661204",
+        "Müşteri numaranız 55667788, giriş şifreniz 102938": "102938",
+        "123456 try again if it does not work, this is your code": "123456",
+    }
+    asked = {
+        "Giriş kodunuz: 123456, ödeme kodunuz: 654321": {"123456", "654321"},
+        "Ali: kod 111222\nAli: kod 333444": {"111222", "333444"},
+    }
+    ignored = [
+        "Saat 1500 gibi buluşalım, 2026 güzel olacak",
+        "1234 ile biten kartınızdan 13.12.2026 09:12'de 750,00 TL harcandı. Şifrenizi paylaşmayın.",
+        "İndirim kodu: YAZ2026 ile 500 TL kazan",
+        "Siparişiniz kargoda. Takip no: 88123344. Şifrenizi kimseyle paylaşmayın",
+        "",
+    ]
+    for text, code in copied.items():
+        found = extract(text, "3444")
+        assert found and clear_winner(found) and found[0][1] == code, (text, found)
+    for text, codes in asked.items():
+        found = extract(text, "3444")
+        assert not clear_winner(found) and {c[1] for c in found} == codes, (text, found)
+    for text in ignored:
+        assert not extract(text, "3444"), (text, extract(text, "3444"))
+    assert extract("Paylaşmayın", "771203 is your code")[0][1] == "771203"
+    print("ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        self_check()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--text":
+        result = extract(sys.argv[2])
+        print("copy" if result and clear_winner(result) else "ask" if result else "ignore", result)
+    elif len(sys.argv) == 1:
+        listen()
+    else:
+        sys.exit(__doc__)
